@@ -13,9 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 # ==========================================
 # 1. ANTI-SPAM WHALE SETTINGS (BTC & GOLD)
-# ==========================================
-TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "9056563999:AAGYtA3DQLWeL3thL_nnxZ5IXdc_ucBiK-Y").strip()
-TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "5113037629").strip()
+# ====================================
 
 MAX_TRADES_MEMORY = 1_000_000
 INITIAL_BACKFILL_PAGES = 10
