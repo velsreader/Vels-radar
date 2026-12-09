@@ -1,6 +1,6 @@
+pandas>=2.0
+requests>=2.31
+yfinance>=0.2.31
+ccxt>=4.2
 
-pandas
-requests
-yfinance
-ccxt
 
