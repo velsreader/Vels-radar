@@ -1,4 +1,6 @@
+flask
 pandas
 requests
 yfinance
 ccxt
+
