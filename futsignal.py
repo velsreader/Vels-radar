@@ -158,3 +158,4 @@ Volume: {s['vol']}x | Moment: {s['move']} | Pullback Up: {s['up']}"""
 
 if __name__=="__main__":
     main()
+    
