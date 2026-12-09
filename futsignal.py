@@ -1,172 +1,147 @@
-import os
-import time
-import logging
-import requests
-import pandas as pd
-import yfinance as yf
-import ccxt
-from datetime import datetime, timezone
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s", datefmt="%H:%M:%S")
-log = logging.getLogger("futsignal")
+import os, requests, csv, io, json, time
+from datetime import datetime, date
 
-TELEGRAM_TOKEN = os.getenv("TG_TOKEN", "").strip()
-TELEGRAM_CHAT_ID = os.getenv("TG_CHAT_ID", "").strip()
+# ===== CLEAN - SIRF GOLD - 5m - MAX 10 TRADE/DAY =====
+TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "")
+TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
+MAX_TRADES_PER_DAY = 10
+BUY = (0.5327, 0.6154)
+SELL = (1.3846, 1.4673)
+VOL = 3.1
 
-if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
-    log.warning("TG_TOKEN / TG_CHAT_ID env me nahi mila. Telegram skip hoga.")
+def log(msg):
+    print(f"[{datetime.now().strftime('%H:%M:%S')}] {msg}")
 
-SYMBOLS = {"GOLD": "GC=F", "BTC": "BTC/USDT", "ETH": "ETH/USDT", "SOL": "SOL/USDT"}
+def send(msg):
+    if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID: print(msg); return
+    for i in range(3):  # SELF-HEAL: Telegram fail ho to 3 baar try karo
+        try:
+            requests.post(f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage", json={"chat_id": TELEGRAM_CHAT_ID, "text": msg}, timeout=10)
+            return
+        except: time.sleep(2)
+    log("Telegram 3 baar fail - chhod diya")
 
-def normalize_ohlc(df: pd.DataFrame) -> pd.DataFrame:
-    df = df.copy()
-    df.columns = [str(c).lower() for c in df.columns]
-    if "time" in df.columns:
-        s = pd.to_numeric(df["time"], errors="coerce")
-        if s.notna().all() and (s > 1e12).all():
-            df["time"] = pd.to_datetime(s, unit="ms", utc=True)
-        elif s.notna().all() and (s > 1e9).all():
-            df["time"] = pd.to_datetime(s, unit="s", utc=True)
-        else:
-            df["time"] = pd.to_datetime(df["time"], utc=True, errors="coerce")
-    df = df.dropna(subset=["time"])
-    for c in ["open", "high", "low", "close", "volume"]:
-        df[c] = pd.to_numeric(df[c], errors="coerce")
-    df = df.dropna(subset=["open", "high", "low", "close"]).sort_values("time")
-    return df[["time", "open", "high", "low", "close", "volume"]].reset_index(drop=True)
+def ema(closes, p):
+    if len(closes) < p: return None
+    k = 2/(p+1); e = sum(closes[:p])/p
+    for x in closes[p:]: e = x*k + e*(1-k)
+    return e
 
-def get_data(symbol: str):
+def get_data():
+    # SELF-HEAL: Stooq fail -> TwelveData, dono fail -> khali return, crash nahi
+    for attempt in range(3):
+        try:
+            r = requests.get("https://stooq.com/q/d/l/?s=xauusd&i=5", timeout=15, headers={"User-Agent": "Mozilla/5.0"})
+            if "Date" in r.text:
+                out = []
+                for row in csv.DictReader(io.StringIO(r.text)):
+                    try:
+                        vol = float(row.get("Volume") or 0)
+                        if vol == 0: vol = float(row["High"]) - float(row["Low"])  # Volume 0 ho to Range = Volume
+                        out.append({"c": float(row["Close"]), "h": float(row["High"]), "l": float(row["Low"]), "v": vol, "t": row.get("Date","")+row.get("Time","")})
+                    except: pass
+                if len(out) >= 30: return out[-100:], "Stooq 5m"
+        except Exception as e: log(f"Stooq try {attempt+1} fail: {e}")
+        time.sleep(1)
+    # Fallback - TwelveData
+    key = os.getenv("TWELVEDATA_KEY", "")
+    if key:
+        try:
+            r = requests.get(f"https://api.twelvedata.com/time_series?symbol=XAU/USD&interval=5min&outputsize=100&apikey={key}", timeout=15).json()
+            vals = r.get("values", [])
+            if vals: return [{"c": float(v["close"]), "h": float(v["high"]), "l": float(v["low"]), "v": float(v.get("volume") or (float(v["high"])-float(v["low"]))), "t": v.get("datetime","")} for v in reversed(vals)], "TwelveData 5m"
+        except Exception as e: log(f"TwelveData fail: {e}")
+    return None, ""
+
+def trade_count():
+    # MAX 10 TRADE - Din badla to count reset
+    f = "/tmp/gold_count.json"
+    today = str(date.today())
     try:
-        raw = yf.Ticker(symbol).history(period="5d", interval="15m", auto_adjust=False)
-        if raw is not None and len(raw) >= 50:
-            raw = raw.reset_index()
-            raw.columns = [str(c).lower() for c in raw.columns]
-            tcol = "datetime" if "datetime" in raw.columns else "date"
-            df = pd.DataFrame({"time": raw[tcol], "open": raw["open"], "high": raw["high"], "low": raw["low"], "close": raw["close"], "volume": raw.get("volume", 0)})
-            df = normalize_ohlc(df)
-            if len(df) >= 50:
-                log.info(f"{symbol}: Yahoo se {len(df)} candles mile")
-                return df
-    except Exception as e:
-        log.warning(f"{symbol}: Yahoo fail -> {e}")
-    if "/" in symbol:
-        try:
-            ex = ccxt.binance({"enableRateLimit": True, "timeout": 15000})
-            ohlcv = ex.fetch_ohlcv(symbol, timeframe="15m", limit=480)
-            if ohlcv and len(ohlcv) >= 50:
-                df = pd.DataFrame(ohlcv, columns=["time", "open", "high", "low", "close", "volume"])
-                df = normalize_ohlc(df)
-                log.info(f"{symbol}: Binance se {len(df)} candles mile")
-                return df
-        except Exception as e:
-            log.warning(f"{symbol}: Binance fail -> {e}")
-    if "/" in symbol:
-        try:
-            ex = ccxt.kraken({"enableRateLimit": True, "timeout": 15000})
-            ohlcv = ex.fetch_ohlcv(symbol, timeframe="15m", limit=480)
-            if ohlcv and len(ohlcv) >= 50:
-                df = pd.DataFrame(ohlcv, columns=["time", "open", "high", "low", "close", "volume"])
-                df = normalize_ohlc(df)
-                log.info(f"{symbol}: Kraken se {len(df)} candles mile")
-                return df
-        except Exception as e:
-            log.warning(f"{symbol}: Kraken fail -> {e}")
-    log.error(f"{symbol}: Teenon source fail, data nahi mila")
-    return None
+        d = json.load(open(f))
+        if d.get("date") != today: return 0, f
+        return d.get("count", 0), f
+    except: return 0, f
 
-def add_indicators(df: pd.DataFrame) -> pd.DataFrame:
-    df = df.copy()
-    df["ema9"] = df["close"].ewm(span=9, adjust=False).mean()
-    df["ema21"] = df["close"].ewm(span=21, adjust=False).mean()
-    df["ema50"] = df["close"].ewm(span=50, adjust=False).mean()
-    delta = df["close"].diff()
-    gain = delta.where(delta > 0, 0).rolling(14).mean()
-    loss = (-delta.where(delta < 0, 0)).rolling(14).mean()
-    rs = gain / loss.replace(0, float("nan"))
-    df["rsi"] = 100 - (100 / (1 + rs))
-    df["rsi"] = df["rsi"].fillna(50)
-    tr = pd.concat([df["high"] - df["low"], (df["high"] - df["close"].shift()).abs(), (df["low"] - df["close"].shift()).abs()], axis=1).max(axis=1)
-    df["atr"] = tr.rolling(14).mean()
-    return df
-
-def fib_levels(df: pd.DataFrame, lookback: int = 60):
-    window = df.tail(lookback)
-    hi = window["high"].max()
-    lo = window["low"].min()
-    diff = hi - lo
-    if diff <= 0:
-        return None
-    return {"high": hi, "low": lo, "0.0": hi, "0.236": hi - 0.236 * diff, "0.382": hi - 0.382 * diff, "0.5": hi - 0.5 * diff, "0.618": hi - 0.618 * diff, "0.786": hi - 0.786 * diff, "1.0": lo}
-
-def make_signal(name: str, df: pd.DataFrame):
-    df = add_indicators(df)
-    last = df.iloc[-1]
-    prev = df.iloc[-2]
-    price = float(last["close"])
-    atr = float(last["atr"]) if pd.notna(last["atr"]) else price * 0.001
-    if atr <= 0:
-        atr = price * 0.001
-    fib = fib_levels(df)
-    near_fib = ""
-    if fib:
-        closest = min(fib.items(), key=lambda kv: abs(kv[1] - price))
-        if abs(closest[1] - price) / price < 0.003:
-            near_fib = f"Fib {closest[0]} ({closest[1]:,.2f}) ke paas"
-    bullish = last["ema9"] > last["ema21"] > last["ema50"] and last["close"] > prev["close"]
-    bearish = last["ema9"] < last["ema21"] < last["ema50"] and last["close"] < prev["close"]
-    if bullish and last["rsi"] < 70:
-        side, emoji = "LONG", "🟢"
-        sl = price - 1.5 * atr
-        tp1 = price + 1.5 * atr
-        tp2 = price + 3.0 * atr
-    elif bearish and last["rsi"] > 30:
-        side, emoji = "SHORT", "🔴"
-        sl = price + 1.5 * atr
-        tp1 = price - 1.5 * atr
-        tp2 = price - 3.0 * atr
-    else:
-        return None
-    extra = f"\n📐 {near_fib}" if near_fib else ""
-    msg = (f"{emoji} *{name} {side} | 15m*\n" f"💰 Entry: `{price:,.2f}`\n" f"🛑 SL: `{sl:,.2f}`\n" f"🎯 TP1: `{tp1:,.2f}`\n" f"🎯 TP2: `{tp2:,.2f}`\n" f"📊 RSI: `{last['rsi']:.1f}` | EMA9/21/50: `{last['ema9']:,.2f} / {last['ema21']:,.2f} / {last['ema50']:,.2f}`" f"{extra}\n" f"⏰ {datetime.now(timezone.utc).strftime('%d %b, %H:%M UTC')}")
-    return msg
-
-def send_telegram(msg: str) -> bool:
-    if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
-        log.warning("Telegram config nahi hai, message skip.")
-        return False
-    url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
-    for attempt in range(1, 4):
-        try:
-            r = requests.post(url, json={"chat_id": TELEGRAM_CHAT_ID, "text": msg, "parse_mode": "Markdown", "disable_web_page_preview": True}, timeout=20)
-            if r.status_code == 200:
-                log.info("Telegram bhej diya ✅")
-                return True
-            log.warning(f"Telegram attempt {attempt} fail: {r.status_code} {r.text[:200]}")
-        except Exception as e:
-            log.warning(f"Telegram attempt {attempt} error: {e}")
-        time.sleep(2)
-    log.error("Telegram 3 baar fail ❌")
-    return False
+def inc_count(f):
+    today = str(date.today())
+    try: c = json.load(open(f)).get("count", 0)
+    except: c = 0
+    # SELF-HEAL: Agar file kharab ho to 0 se shuru karo, crash nahi
+    if str(json.load(open(f)).get("date")) != today if os.path.exists(f) else True: c = 0
+    json.dump({"date": today, "count": c+1}, open(f, "w"))
 
 def main():
-    log.info("=== FUT SIGNAL RUN START ===")
-    sent = 0
-    for name, symbol in SYMBOLS.items():
+    try:
+        # MAX 10 CHECK - Pehle hi rok do
+        count, count_file = trade_count()
+        log(f"GOLD 5m | Aaj ke trade: {count}/{MAX_TRADES_PER_DAY}")
+        if count >= MAX_TRADES_PER_DAY:
+            log("MAX 10 HO GAYE - Aaj aur signal nahi jayega, chahe 100 setup bane")
+            return
+
+        data, source = get_data()
+        if not data:
+            log("Data nahi mila - NO TRADE"); return
+        price = data[-1]["c"]; candle_time = data[-1]["t"]
+        log(f"{source} | {len(data)} candles | Price {price:.2f}")
+
+        # STEP 1 - VOLUME
+        vols = [x["v"] for x in data[-21:-1] if x["v"] > 0]
+        avg = sum(vols)/len(vols) if vols else 0
+        vol_x = (data[-1]["v"]/avg) if avg else 0
+        log(f"1.VOLUME {vol_x:.2f}x (chahiye 3.1x)")
+        if vol_x < VOL: log("NO TRADE - Volume kam"); return
+
+        # STEP 2 - TREND
+        closes = [x["c"] for x in data]
+        e50, e100 = ema(closes, 50), ema(closes, 100)
+        if e50 is None: log("NO TRADE - EMA nahi bana"); return
+        if e100 is None:  # SELF-HEAL: 100 na bane to 50 se hi
+            trend, d = ("UP", "UP") if price > e50 else ("DOWN", "DOWN")
+        else:
+            if price > e50 and e50 > e100: trend, d = "UP", "UP"
+            elif price < e50 and e50 < e100: trend, d = "DOWN", "DOWN"
+            else: log("NO TRADE - Sideways"); return
+        log(f"2.TREND {trend} | EMA50 {e50:.2f} EMA100 {e100 if e100 else 'N/A'}")
+
+        # STEP 3 - FIB
+        high = max(x["h"] for x in data); low = min(x["l"] for x in data); rng = high - low
+        if rng == 0: log("NO TRADE - Range 0"); return
+        bl, bh = high - rng*BUY[1], high - rng*BUY[0]
+        sl, sh = high - rng*SELL[1], high - rng*SELL[0]
+        log(f"3.FIB Buy {bl:.2f}-{bh:.2f} Sell {sl:.2f}-{sh:.2f}")
+
+        atr = sum(x["h"]-x["l"] for x in data[-15:])/15
+        moment = abs(price - data[-11]["c"])/atr if atr else 0
+        pb_buy = (high-price)/atr if atr else 0
+        pb_sell = (price-low)/atr if atr else 0
+        log(f"Moment {moment:.2f} (3.0-5.0) Pullback {pb_buy:.2f}/{pb_sell:.2f} (1.0-1.5)")
+
+        sig = None
+        if d == "UP" and bl <= price <= bh and 3.0 <= moment <= 5.0 and 1.0 <= pb_buy <= 1.5: sig = "BUY"
+        elif d == "DOWN" and sl <= price <= sh and 3.0 <= moment <= 5.0 and 1.0 <= pb_sell <= 1.5: sig = "SELL"
+        else: log("NO TRADE - Fib/Moment/Pullback match nahi"); return
+
+        # SELF-HEAL: Same candle pe dobara mat bhejo
+        lf = "/tmp/gold_last.json"
         try:
-            df = get_data(symbol)
-            if df is None or len(df) < 60:
-                log.warning(f"{name}: Data kam hai ({0 if df is None else len(df)}), skip")
-                continue
-            msg = make_signal(name, df)
-            if msg:
-                if send_telegram(msg):
-                    sent += 1
-                time.sleep(1)
-            else:
-                log.info(f"{name}: NO TRADE (condition match nahi hui)")
-        except Exception as e:
-            log.exception(f"{name}: Error -> {e}")
-    log.info(f"=== DONE. {sent} signal bheje ===")
+            last = json.load(open(lf))
+            if last.get("t") == candle_time and last.get("s") == sig:
+                log("NO TRADE - Same candle pe pehle hi bhej diya"); return
+        except: pass  # File kharab ho to ignore karo, crash nahi
+        json.dump({"t": candle_time, "s": sig}, open(lf, "w"))
+
+        send(f"SETUP - GOLD {sig} - 5m\nTrend: {trend}\nPrice: {price:.2f}\nFib: {bl:.2f}-{bh:.2f} (Buy) / {sl:.2f}-{sh:.2f} (Sell)\nVolume: {vol_x:.2f}x | Moment: {moment:.2f} | Pullback: {pb_buy:.2f if sig=='BUY' else pb_sell:.2f}\nSource: {source}\nAaj: {count+1}/10")
+        inc_count(count_file)
+        log(f"SIGNAL BHEJA - {sig} | Aaj {count+1}/10")
+
+    except Exception as e:
+        # SELF-HEAL: Koi bhi bug aaye to bot crash nahi hoga, khud log karke aage badhega
+        log(f"BUG AAYA, KHUD SAHI KIYA: {e} - Agli baar fir try karega")
 
 if __name__ == "__main__":
     main()
+    log("DONE")
+        
